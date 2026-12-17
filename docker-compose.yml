@@ -1,0 +1,122 @@
+name: skygroup
+
+x-backend: &backend
+  build: ./backend
+  image: skygroup-backend
+  restart: unless-stopped
+  environment: &backend-env
+    DATABASE_URL: postgresql://sky:${POSTGRES_PASSWORD:-sky}@postgres:5432/sky
+    REDIS_URL: redis://redis:6379/0
+    COMMENTS_URL: http://comments:8001
+    SECRET_KEY: ${SECRET_KEY:-dev-only-secret}
+    CACHE_REFRESH_SECRET: ${CACHE_REFRESH_SECRET:-dev-only-refresh}
+    COOKIE_SECURE: ${COOKIE_SECURE:-0}
+    # В документе порог 10 000. Здесь 100, чтобы на демо-данных работали оба режима
+    FANOUT_THRESHOLD: ${FANOUT_THRESHOLD:-100}
+  volumes: [media:/data]
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: sky
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sky}
+      POSTGRES_DB: sky
+    volumes: [postgres:/var/lib/postgresql/data]
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U sky -h 127.0.0.1"]
+      interval: 3s
+      retries: 20
+
+  redis:
+    image: redis:8-alpine
+    restart: unless-stopped
+    command: redis-server --save "" --appendonly no   # только кэш: всё восстанавливается из PostgreSQL
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 3s
+      retries: 20
+
+  seed:
+    <<: *backend
+    restart: "no"
+    command: python -m app.seed
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+  api:
+    <<: *backend
+    environment:
+      <<: *backend-env
+      WEB_CONCURRENCY: ${API_WORKERS:-4}   # число процессов uvicorn
+      PROMETHEUS_MULTIPROC_DIR: /run/metrics
+    tmpfs: ["/run/metrics:mode=1777"]      # очищается при каждом запуске
+    depends_on:
+      seed: { condition: service_completed_successfully }
+    healthcheck: &health
+      test: [CMD, python, -c, "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 5s
+      retries: 20
+
+  comments:
+    <<: *backend
+    command: uvicorn app.comments_service:app --host 0.0.0.0 --port 8001
+    depends_on:
+      seed: { condition: service_completed_successfully }
+    healthcheck:
+      <<: *health
+      test: [CMD, python, -c, "import urllib.request as u; u.urlopen('http://127.0.0.1:8001/health', timeout=2)"]
+
+  worker:
+    <<: *backend
+    command: python -m app.worker
+    depends_on:
+      seed: { condition: service_completed_successfully }
+
+  web:
+    build: ./frontend
+    image: skygroup-web
+    restart: unless-stopped
+    environment:
+      API_URL: http://api:8000
+    depends_on:
+      api: { condition: service_healthy }
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/login').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 5s
+      retries: 20
+
+  nginx:
+    image: nginx:1.29-alpine
+    restart: unless-stopped
+    ports: ["${PORT:-8080}:80"]
+    environment:
+      CACHE_REFRESH_SECRET: ${CACHE_REFRESH_SECRET:-dev-only-refresh}
+      NGINX_ENVSUBST_FILTER: ^CACHE_REFRESH_SECRET$$   # остальные $$-переменные принадлежат nginx
+    volumes:
+      - ./nginx/templates:/etc/nginx/templates:ro
+      - ./nginx/snippets:/etc/nginx/snippets:ro
+      - ./nginx/fallback:/var/www/fallback:ro
+      - media:/data:ro
+    depends_on:
+      web: { condition: service_healthy }
+      comments: { condition: service_healthy }
+    healthcheck:
+      test: [CMD, wget, -qO-, "http://127.0.0.1/login"]
+      interval: 5s
+      retries: 20
+
+  tests:
+    <<: *backend
+    profiles: [tests]
+    restart: "no"
+    command: python -m pytest -q -p no:cacheprovider tests
+    depends_on:
+      nginx: { condition: service_healthy }
+      worker: { condition: service_started }
+
+volumes:
+  postgres:
+  media:

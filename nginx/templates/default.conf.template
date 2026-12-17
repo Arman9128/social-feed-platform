@@ -1,0 +1,101 @@
+proxy_cache_path /var/cache/nginx/html   keys_zone=html:50m   max_size=5g inactive=24h use_temp_path=off;
+proxy_cache_path /var/cache/nginx/rsc    keys_zone=rsc:20m    max_size=1g inactive=60s use_temp_path=off;
+proxy_cache_path /var/cache/nginx/api    keys_zone=api:20m    max_size=1g inactive=10m use_temp_path=off;
+# Чанки прошлых сборок: страницы в кэше продолжают на них ссылаться после деплоя
+proxy_cache_path /var/cache/nginx/static keys_zone=static:10m max_size=1g inactive=30d use_temp_path=off;
+
+# App Router отвечает на один и тот же URL либо HTML, либо RSC: это разные записи
+map $http_rsc $page_zone { default rsc;  "" html; }
+
+# utm, fbclid и прочие метки не попадают ни в ключ, ни в Next.js
+map $arg__rsc $page_args {
+    default                  "";
+    "~^[A-Za-z0-9_-]{1,32}$" "_rsc=$arg__rsc";
+}
+
+# Сброс кэша при удалении поста: воркер присылает секрет, ответ перезаписывает копию
+map $http_x_cache_refresh $cache_refresh {
+    default                   0;
+    "${CACHE_REFRESH_SECRET}" 1;
+}
+
+# Гостям незачем доходить до бэкенда за личными данными
+map "$request_method:$cookie_session" $guest_read { default 0;  "GET:" 1; }
+
+resolver 127.0.0.11 valid=2s;   # после деплоя адреса контейнеров меняются
+resolver_timeout 1s;             # и столько же ждём после неудачного запроса к DNS, по умолчанию 30 с
+upstream next { zone up_next 64k; server web:3000 resolve max_fails=0; keepalive 64; }
+upstream api  { zone up_api  64k; server api:8000 resolve max_fails=0; keepalive 64; }
+
+log_format timing '$remote_addr "$request" $status cache=$upstream_cache_status '
+                  'time=$request_time upstream=$upstream_response_time';
+
+server {
+    listen 80;
+    server_name _;
+    access_log /var/log/nginx/access.log timing;
+    client_max_body_size 50m;
+
+    gzip on;
+    gzip_proxied any;
+    gzip_types application/json application/javascript text/css text/x-component image/svg+xml;
+
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $http_host;
+    proxy_connect_timeout 300ms;
+
+    # --- Публичные страницы -------------------------------------------------
+    location ~ ^/(post|profile|category)/ { include snippets/public-page.conf; }
+    location = /                           { include snippets/public-page.conf; }
+
+    # --- Публичный API: догрузка списков и комментариев ---------------------
+    location /api/public/ {
+        proxy_pass http://api;
+        include snippets/anonymous.conf;
+        proxy_cache api;
+        proxy_cache_key "$uri?$arg_cursor";
+        proxy_cache_valid 200 10s;
+        proxy_cache_valid 404 5s;
+        proxy_read_timeout 1s;
+        add_header Cache-Control "no-cache";
+        add_header X-Cache $upstream_cache_status;
+    }
+
+    # --- Личный API: не кэшируется ------------------------------------------
+    location ~ ^/api/(me|feed|subscriptions)(/|$) {
+        if ($guest_read) { return 401; }
+        proxy_pass http://api;
+        proxy_read_timeout 10s;
+    }
+    location /api/ { proxy_pass http://api; proxy_read_timeout 30s; }
+
+    # --- Статика -------------------------------------------------------------
+    location /media/ {
+        root /data;
+        add_header Cache-Control "public, max-age=31536000, immutable";
+        add_header X-Content-Type-Options nosniff;
+    }
+    location /_next/static/ {
+        proxy_pass http://next;
+        proxy_set_header Connection "";
+        proxy_set_header Accept-Encoding "";
+        proxy_cache static;
+        proxy_cache_key $uri;
+        proxy_cache_valid 200 30d;
+        proxy_cache_use_stale error timeout updating http_404 http_500 http_502 http_503 http_504;
+    }
+
+    # --- Остальные страницы (лента, вход, новый пост): общая оболочка --------
+    location / {
+        proxy_pass http://next;
+        proxy_set_header Connection "";      # свой proxy_set_header отменяет унаследованные
+        proxy_set_header Host $http_host;
+        proxy_set_header Cookie "";
+        proxy_read_timeout 5s;
+        proxy_intercept_errors on;
+        error_page 500 502 503 504 /static-error.html;
+    }
+
+    location = /static-error.html { root /var/www/fallback; internal; }
+}
